@@ -545,30 +545,13 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       // 使用外层计算好的 actualTotalChunks
 
-      // 断点续传：从 localStorage 读取上次中断的 checkpoint
-      // Resume upload: read checkpoint from localStorage for the last interrupted upload
-      let startChunkIndex = 0
-      try {
-        const cpRaw = plugin.app.loadLocalStorage(checkpointKey) as string | undefined;
-        if (cpRaw) {
-          const cp = JSON.parse(cpRaw) as { sessionId?: string; lastChunkIndex?: number; contentHash?: string }
-          if (cp.sessionId === data.sessionId &&
-            cp.contentHash === contentHash &&
-            typeof cp.lastChunkIndex === 'number' &&
-            cp.lastChunkIndex >= 0 &&
-            cp.lastChunkIndex < actualTotalChunks - 1) {
-            startChunkIndex = cp.lastChunkIndex + 1
-            dump(`Resume upload from chunk ${startChunkIndex}/${actualTotalChunks}: ${data.path}`)
-          }
-        }
-      } catch (e) {
-        dump(`Failed to read upload checkpoint for ${data.path}`, e)
-      }
-
-      // 如从断点恢复，则同步累加已上传计数以对齐进度
-      if (startChunkIndex > 0) {
-        plugin.uploadedChunksCount += startChunkIndex
-      }
+      // 不从断点续传：断点在分片进发送缓冲时就记，断线/重启时缓冲和隧道里的分片会丢，
+      // 从断点往后发会漏片，服务端凑不齐既不回 Ack 也不报错（会话 1 天才过期）。
+      // 一律从第 0 片发，服务端按分片号去重，只补缺的。
+      // No resume: the checkpoint was saved when a chunk entered the send buffer, so chunks lost
+      // in flight on disconnect were skipped and the server never completed. Always start at 0;
+      // the server dedups by chunk index and fills the gaps.
+      const startChunkIndex = 0
 
       // 打印上传信息表格
       dump([
@@ -620,21 +603,6 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
             const currentProgress = Math.floor(((i + 1) / actualTotalChunks) * 100);
             const isLastChunk = (i + 1) === actualTotalChunks;
 
-            // 更新断点续传 checkpoint（发送成功后，非最后一块）
-            // Update resume checkpoint after successful send (not the last chunk)
-            if (!isLastChunk) {
-              try {
-                plugin.app.saveLocalStorage(checkpointKey, JSON.stringify({
-                  sessionId: data.sessionId,
-                  lastChunkIndex: i,
-                  contentHash: contentHash,
-                  timestamp: Date.now(),
-                }))
-              } catch (e) {
-                dump(`Failed to save upload checkpoint for ${data.path}`, e)
-              }
-            }
-
             // 更新日志进度
             SyncLogManager.getInstance().addOrUpdateLog({
               id: data.sessionId,
@@ -651,11 +619,10 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
           }
         )
 
-        // 连接不可用：分片未真正发出，立即中断循环，保留断点续传 checkpoint（不清除、不标记完成任务数），
-        // 等重连后由后续同步轮次从 checkpoint 处续传，避免"分片假成功"（空转跑完循环但数据未真正传完）
+        // 连接不可用：分片未真正发出，立即中断循环（不标记完成任务数），
+        // 等重连后由后续同步轮次重新上传，避免"分片假成功"（空转跑完循环但数据未真正传完）
         // Connection unavailable: the chunk was never actually sent. Break immediately and keep the
-        // resume checkpoint intact (don't clear it, don't bump the completed counter) so the next
-        // sync round can resume from the checkpoint after reconnect.
+        // completed counter untouched so the next sync round re-uploads after reconnect.
         if (sendResult === 'closed') {
           dump(`Upload interrupted for ${data.path} at chunk ${i}/${actualTotalChunks} (connection closed), will resume after reconnect`);
           SyncLogManager.getInstance().addOrUpdateLog({
@@ -664,7 +631,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
             action: 'FileUpload',
             path: data.path,
             status: 'pending',
-            message: '连接已断开，等待重连后续传'
+            message: '连接已断开，等待重连后重传'
           });
           return;
         }
